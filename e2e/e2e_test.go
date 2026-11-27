@@ -198,6 +198,8 @@ func (e *env) startBinary(t *testing.T) (stop func()) {
 	}
 	cmd := exec.Command(e.binary, "--config", e.path("config.yaml"), "--metrics-addr", e.metricsAddr)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
+	// t.Cleanup doesn't run when go test panics on -timeout: let the kernel stop the child.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -260,6 +262,12 @@ func (e *env) metric(t *testing.T, series string) float64 {
 	return -1
 }
 
+// waitLog waits for a watcher log line; handlers log it after deciding not to render.
+func (e *env) waitLog(t *testing.T, substr string) {
+	t.Helper()
+	eventually(t, wait, func() bool { return strings.Contains(readFile(t, e.path("watcher.log")), substr) }, "log: "+substr)
+}
+
 func (e *env) output(t *testing.T) string { return readFile(t, e.path("output")) }
 
 func (e *env) cmdRuns(t *testing.T) int { return strings.Count(readFile(t, e.path("cmd.log")), "\n") }
@@ -301,7 +309,10 @@ func TestSmoke(t *testing.T) {
 	// 1. Below minNodeCount: nothing rendered. kind's own node has no ExternalIP.
 	createNode(t, cs, "e2e-a", "203.0.113.1")
 	e.startBinary(t)
-	eventually(t, wait, func() bool { return e.metric(t, "k8s_node_watcher_nodes_current") == 1 }, "synced with 1 node")
+	e.waitLog(t, "Initial sync complete")
+	if v := e.metric(t, "k8s_node_watcher_nodes_current"); v != 1 {
+		t.Fatalf("nodes_current = %v, want 1", v)
+	}
 	if out := e.output(t); out != "" {
 		t.Fatalf("below min: expected no output, got %q", out)
 	}
@@ -337,13 +348,18 @@ func TestSmoke(t *testing.T) {
 		}
 		return false
 	}, "node controller tainted fake node")
+	// Events for one object arrive in order: once this sentinel UPDATE is handled,
+	// the taint and status UPDATEs before it are too.
+	updates = e.metric(t, `k8s_node_watcher_events_total{event_type="UPDATE"}`)
+	labelNode(t, cs, "e2e-a", "sentinel", "1")
+	eventually(t, wait, func() bool {
+		return e.metric(t, `k8s_node_watcher_events_total{event_type="UPDATE"}`) > updates
+	}, "sentinel UPDATE processed")
 	expectRuns(t, e, 2)
 
 	// 5. Delete below minNodeCount is blocked.
 	deleteNode(t, cs, "e2e-b")
-	eventually(t, wait, func() bool {
-		return e.metric(t, `k8s_node_watcher_events_total{event_type="DELETE"}`) >= 1
-	}, "DELETE processed")
+	e.waitLog(t, "Safety check failed")
 	if out := e.output(t); out != want {
 		t.Fatalf("below min: output changed to %q", out)
 	}
