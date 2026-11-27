@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 )
 
 const ipsTmpl = "{{range .AllIPs}}{{.}}\n{{end}}"
@@ -361,6 +362,39 @@ func TestTemplateErrorCounted(t *testing.T) {
 
 	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
 	eventually(t, wait, func() bool { return failures() == 1 }, "render failure counted")
+	if n := cmdRuns(t, env); n != 0 {
+		t.Fatalf("expected 0 command runs, got %d", n)
+	}
+}
+
+func TestDeleteTombstone(t *testing.T) {
+	w, _, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	w.nodeIPs = map[string]string{"n1": "203.0.113.1", "n2": "203.0.113.2"}
+
+	w.onDelete(cache.DeletedFinalStateUnknown{Key: "n1", Obj: fakeNode("n1", "203.0.113.1")})
+
+	if _, ok := w.nodeIPs["n1"]; ok {
+		t.Fatal("n1 still in state after tombstone delete")
+	}
+	out := readOutput(t, env)
+	if !strings.Contains(out, "203.0.113.2") || strings.Contains(out, "203.0.113.1") {
+		t.Fatalf("unexpected output %q", out)
+	}
+	if n := cmdRuns(t, env); n != 1 {
+		t.Fatalf("expected 1 command run, got %d", n)
+	}
+}
+
+func TestDeleteTombstoneNonNode(t *testing.T) {
+	w, _, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	w.nodeIPs = map[string]string{"n1": "203.0.113.1", "n2": "203.0.113.2"}
+
+	w.onDelete(cache.DeletedFinalStateUnknown{Key: "x", Obj: "junk"})
+	w.onDelete(42)
+
+	if len(w.nodeIPs) != 2 {
+		t.Fatalf("state changed: %v", w.nodeIPs)
+	}
 	if n := cmdRuns(t, env); n != 0 {
 		t.Fatalf("expected 0 command runs, got %d", n)
 	}

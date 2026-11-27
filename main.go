@@ -340,10 +340,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 			node := newObj.(*corev1.Node)
 			w.handleNodeEvent("UPDATE", node)
 		},
-		DeleteFunc: func(obj any) {
-			node := obj.(*corev1.Node)
-			w.handleNodeEvent("DELETE", node)
-		},
+		DeleteFunc: w.onDelete,
 	})
 	if err != nil {
 		return fmt.Errorf("add event handler: %w", err)
@@ -425,6 +422,20 @@ func (w *Watcher) initialSync(informer cache.SharedIndexInformer) error {
 	}
 
 	return nil
+}
+
+// onDelete handles informer deletes, including tombstones for nodes deleted
+// while the watch was disconnected.
+func (w *Watcher) onDelete(obj any) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	node, ok := obj.(*corev1.Node)
+	if !ok {
+		w.logger.Warn("Unexpected object in delete event", "type", fmt.Sprintf("%T", obj))
+		return
+	}
+	w.handleNodeEvent("DELETE", node)
 }
 
 // handleNodeEvent processes node events
