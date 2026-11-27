@@ -538,3 +538,40 @@ func TestEventsAfterSyncStillRender(t *testing.T) {
 	addNode(t, cs, fakeNode("n2", "203.0.113.2"))
 	eventually(t, wait, func() bool { return cmdRuns(t, env) == 2 }, "render after sync")
 }
+
+func TestFailedCommandRetryThrottled(t *testing.T) {
+	w, cs, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	w.retryInterval = time.Hour
+	if err := os.WriteFile(env.FailMarker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	startWatcher(t, w, env)
+	failures, updates := cmdDelta("failure"), eventsDelta("UPDATE")
+
+	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
+	eventually(t, wait, func() bool { return failures() == 1 }, "first command fails")
+	for i := 0; i < 3; i++ {
+		setLabel(t, cs, "n1", "burst", fmt.Sprint(i))
+	}
+	eventually(t, wait, func() bool { return updates() == 3 }, "UPDATE burst processed")
+	handled(w)
+	if n := cmdRuns(t, env); n != 1 {
+		t.Fatalf("retry not throttled: %d command runs, want 1", n)
+	}
+
+	setIP(t, cs, "n1", "203.0.113.9")
+	eventually(t, wait, func() bool { return cmdRuns(t, env) == 2 }, "real change renders despite throttle")
+}
+
+func TestInitialSyncDropsStaleState(t *testing.T) {
+	w, _, env := newTestWatcher(t, defaultCfg(), ipsTmpl, fakeNode("n1", "203.0.113.1"))
+	// A node whose ADD was handled before sync but which was deleted before
+	// initialSync ran: it is in nodeIPs but no longer in the informer cache.
+	w.nodeIPs["gone"] = "203.0.113.66"
+	startWatcher(t, w, env)
+
+	eventually(t, wait, func() bool { return cmdRuns(t, env) == 1 }, "startup render")
+	if out := readOutput(t, env); strings.Contains(out, "203.0.113.66") {
+		t.Fatalf("stale node rendered: %q", out)
+	}
+}

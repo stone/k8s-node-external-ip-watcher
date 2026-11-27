@@ -231,8 +231,6 @@ watcher with the `node-ip-watcher` ServiceAccount from `k8s-manifests/` and
 create fake nodes with external IPs, since kind nodes have none.
 
 Rendered nodes are sorted by node name, so output is stable across restarts.
-When upgrading from a version without sorting, expect one reload with
-reordered lines.
 
 ## Kubernetes RBAC Setup for k8s-node-external-ip-watcher
 

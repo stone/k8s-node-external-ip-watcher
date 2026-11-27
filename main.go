@@ -111,15 +111,17 @@ type NodeInfo struct {
 
 // Watcher manages the node watching logic
 type Watcher struct {
-	config       *Config
-	client       kubernetes.Interface
-	logger       *slog.Logger
-	mu           sync.RWMutex
-	currentHash  string
-	retryPending bool              // last render or command failed; retry on next event
-	synced       bool              // initial sync done; events before it only update state
-	nodeIPs      map[string]string // node name -> external IP
-	tmpl         *template.Template
+	config        *Config
+	client        kubernetes.Interface
+	logger        *slog.Logger
+	mu            sync.RWMutex
+	currentHash   string
+	retryPending  bool              // last render or command failed; retry on next event
+	synced        bool              // initial sync done; events before it only update state
+	retryAfter    time.Time         // earliest retry of a failed render or command
+	retryInterval time.Duration     // min time between retries without a node change
+	nodeIPs       map[string]string // node name -> external IP
+	tmpl          *template.Template
 }
 
 func main() {
@@ -317,6 +319,8 @@ func NewWatcher(cfg *Config, logger *slog.Logger) (*Watcher, error) {
 		logger:  logger,
 		nodeIPs: make(map[string]string),
 		tmpl:    tmpl,
+		// Stops a failing command re-running for every node on each resync.
+		retryInterval: 30 * time.Second,
 	}, nil
 }
 
@@ -376,6 +380,10 @@ func (w *Watcher) initialSync(informer cache.SharedIndexInformer) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	defer func() { w.synced = true }()
+
+	// The informer cache is the full truth now; drop state from events for
+	// nodes deleted before this ran.
+	w.nodeIPs = make(map[string]string)
 
 	// List all nodes from informer's store
 	items := informer.GetStore().List()
@@ -503,7 +511,7 @@ func (w *Watcher) handleNodeEvent(eventType string, node *corev1.Node) {
 		return
 	}
 
-	if !changed && !w.retryPending {
+	if !changed && (!w.retryPending || time.Now().Before(w.retryAfter)) {
 		w.logger.Debug("No IP changes detected, skipping render")
 		return
 	}
@@ -524,10 +532,11 @@ func (w *Watcher) handleNodeEvent(eventType string, node *corev1.Node) {
 }
 
 // renderAndExecute renders the template and executes the command, and marks a
-// retry for the next event (including resync) if either fails.
+// retry for the next event (including resync) after retryInterval if either fails.
 func (w *Watcher) renderAndExecute() error {
 	err := w.render()
 	w.retryPending = err != nil
+	w.retryAfter = time.Now().Add(w.retryInterval)
 	return err
 }
 

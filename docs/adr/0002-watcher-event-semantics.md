@@ -27,18 +27,18 @@ wrong or undefined:
 
 1. The delete handler unwraps tombstones; anything else is logged and ignored.
 2. A failed render or command is retried on the **next event of any kind,
-   including informer resync** (`resyncInterval`, default 300s). No separate
+   including informer resync** (`resyncInterval`, default 300s), at most once
+   per 30s so a resync burst does not re-run it once per node. No separate
    retry timer or setting.
 3. Nodes are rendered **sorted by node name**; static IPs follow in config order.
-4. Events before the initial sync only update state; the initial sync renders
-   once with the full node list.
+4. Events before the initial sync only update state; the initial sync rebuilds
+   state from the informer cache and renders once with the full node list.
 5. A node that loses its `ExternalIP` is **dropped from the output**, like a
    delete, and subject to the same `minNodeCount` check. A stale IP may
    point traffic at an address the provider has reassigned.
 
 ## Consequences
 
-- After upgrading, the first render reorders lines once (one extra reload).
 - Worst-case retry delay after a failed command is one resync interval.
 - Output now changes when a node briefly loses its external address;
   `minNodeCount` remains the guard against emptying the list.
