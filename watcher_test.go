@@ -370,6 +370,7 @@ func TestTemplateErrorCounted(t *testing.T) {
 func TestDeleteTombstone(t *testing.T) {
 	w, _, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
 	w.nodeIPs = map[string]string{"n1": "203.0.113.1", "n2": "203.0.113.2"}
+	w.synced = true
 
 	w.onDelete(cache.DeletedFinalStateUnknown{Key: "n1", Obj: fakeNode("n1", "203.0.113.1")})
 
@@ -388,6 +389,7 @@ func TestDeleteTombstone(t *testing.T) {
 func TestDeleteTombstoneNonNode(t *testing.T) {
 	w, _, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
 	w.nodeIPs = map[string]string{"n1": "203.0.113.1", "n2": "203.0.113.2"}
+	w.synced = true
 
 	w.onDelete(cache.DeletedFinalStateUnknown{Key: "x", Obj: "junk"})
 	w.onDelete(42)
@@ -481,4 +483,50 @@ func TestFailedCommandRetriedOnResync(t *testing.T) {
 	if n := cmdRuns(t, env); n != runs {
 		t.Fatalf("command re-ran after success: %d runs, want %d", n, runs)
 	}
+}
+
+func TestStartupRendersOnce(t *testing.T) {
+	cfg := defaultCfg()
+	cfg.MinNodeCount = 2
+	adds := eventsDelta("ADD")
+	w, _, env := newTestWatcher(t, cfg, ipsTmpl,
+		fakeNode("n1", "203.0.113.1"), fakeNode("n2", "203.0.113.2"), fakeNode("n3", "203.0.113.3"))
+	startWatcher(t, w, env)
+
+	eventually(t, wait, func() bool { return adds() == 3 && cmdRuns(t, env) >= 1 }, "startup events and first render")
+	if n := cmdRuns(t, env); n != 1 {
+		t.Fatalf("expected 1 command run at startup, got %d", n)
+	}
+	out := readOutput(t, env)
+	for _, ip := range []string{"203.0.113.1", "203.0.113.2", "203.0.113.3"} {
+		if !strings.Contains(out, ip) {
+			t.Fatalf("output missing %s: %q", ip, out)
+		}
+	}
+}
+
+func TestStartupFailedCommandRetried(t *testing.T) {
+	cfg := defaultCfg()
+	cfg.ResyncInterval = 1
+	w, _, env := newTestWatcher(t, cfg, ipsTmpl, fakeNode("n1", "203.0.113.1"))
+	if err := os.WriteFile(env.FailMarker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	failures, successes := cmdDelta("failure"), cmdDelta("success")
+	startWatcher(t, w, env)
+
+	eventually(t, wait, func() bool { return failures() == 1 }, "startup command fails")
+	if err := os.Remove(env.FailMarker); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, wait, func() bool { return successes() == 1 }, "startup command retried on resync")
+}
+
+func TestEventsAfterSyncStillRender(t *testing.T) {
+	w, cs, env := newTestWatcher(t, defaultCfg(), ipsTmpl, fakeNode("n1", "203.0.113.1"))
+	startWatcher(t, w, env)
+
+	eventually(t, wait, func() bool { return cmdRuns(t, env) == 1 }, "startup render")
+	addNode(t, cs, fakeNode("n2", "203.0.113.2"))
+	eventually(t, wait, func() bool { return cmdRuns(t, env) == 2 }, "render after sync")
 }

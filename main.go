@@ -117,6 +117,7 @@ type Watcher struct {
 	mu           sync.RWMutex
 	currentHash  string
 	retryPending bool              // last render or command failed; retry on next event
+	synced       bool              // initial sync done; events before it only update state
 	nodeIPs      map[string]string // node name -> external IP
 	tmpl         *template.Template
 }
@@ -374,6 +375,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 func (w *Watcher) initialSync(informer cache.SharedIndexInformer) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	defer func() { w.synced = true }()
 
 	// List all nodes from informer's store
 	items := informer.GetStore().List()
@@ -496,6 +498,11 @@ func (w *Watcher) handleNodeEvent(eventType string, node *corev1.Node) {
 	currentNodeCount.Set(float64(len(w.nodeIPs)))
 
 	// If nothing changed, skip rendering
+	// Before the initial sync, only collect state; initialSync renders once.
+	if !w.synced {
+		return
+	}
+
 	if !changed && !w.retryPending {
 		w.logger.Debug("No IP changes detected, skipping render")
 		return
