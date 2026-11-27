@@ -217,6 +217,23 @@ backend k8s_nodes
 {{- end }}
 ```
 
+## Testing
+
+```bash
+make test      # logic tests against a fake API server, no cluster needed
+make e2e       # smoke tests of the built binary against a kind cluster
+make e2e-down  # delete the kind cluster
+```
+
+`make e2e` needs Docker, kind and kubectl. It creates the kind cluster
+`node-ip-watcher-e2e` on first run and reuses it afterwards. The tests run the
+watcher with the `node-ip-watcher` ServiceAccount from `k8s-manifests/` and
+create fake nodes with external IPs, since kind nodes have none.
+
+Rendered nodes are sorted by node name, so output is stable across restarts.
+When upgrading from a version without sorting, expect one reload with
+reordered lines.
+
 ## Kubernetes RBAC Setup for k8s-node-external-ip-watcher
 
 There are example RBAC manifests in the `k8s-manifests` directory.
