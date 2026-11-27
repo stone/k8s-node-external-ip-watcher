@@ -1,9 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
-	"bytes"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -455,5 +455,30 @@ func TestLostExternalIPBlockedByMin(t *testing.T) {
 	}
 	if n := cmdRuns(t, env); n != 1 {
 		t.Fatalf("below min: expected 1 run, got %d", n)
+	}
+}
+
+func TestFailedCommandRetriedOnResync(t *testing.T) {
+	cfg := defaultCfg()
+	cfg.ResyncInterval = 1
+	w, cs, env := newTestWatcher(t, cfg, ipsTmpl)
+	if err := os.WriteFile(env.FailMarker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	startWatcher(t, w, env)
+	failures, successes := cmdDelta("failure"), cmdDelta("success")
+
+	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
+	eventually(t, wait, func() bool { return failures() == 1 }, "first command fails")
+
+	if err := os.Remove(env.FailMarker); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, wait, func() bool { return successes() == 1 }, "command retried on resync without node change")
+
+	runs, updates := cmdRuns(t, env), eventsDelta("UPDATE")
+	eventually(t, wait, func() bool { return updates() >= 2 }, "two more resyncs")
+	if n := cmdRuns(t, env); n != runs {
+		t.Fatalf("command re-ran after success: %d runs, want %d", n, runs)
 	}
 }

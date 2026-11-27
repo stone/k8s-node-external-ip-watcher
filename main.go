@@ -111,13 +111,14 @@ type NodeInfo struct {
 
 // Watcher manages the node watching logic
 type Watcher struct {
-	config      *Config
-	client      kubernetes.Interface
-	logger      *slog.Logger
-	mu          sync.RWMutex
-	currentHash string
-	nodeIPs     map[string]string // node name -> external IP
-	tmpl        *template.Template
+	config       *Config
+	client       kubernetes.Interface
+	logger       *slog.Logger
+	mu           sync.RWMutex
+	currentHash  string
+	retryPending bool              // last render or command failed; retry on next event
+	nodeIPs      map[string]string // node name -> external IP
+	tmpl         *template.Template
 }
 
 func main() {
@@ -495,7 +496,7 @@ func (w *Watcher) handleNodeEvent(eventType string, node *corev1.Node) {
 	currentNodeCount.Set(float64(len(w.nodeIPs)))
 
 	// If nothing changed, skip rendering
-	if !changed {
+	if !changed && !w.retryPending {
 		w.logger.Debug("No IP changes detected, skipping render")
 		return
 	}
@@ -515,8 +516,15 @@ func (w *Watcher) handleNodeEvent(eventType string, node *corev1.Node) {
 	}
 }
 
-// renderAndExecute renders the template and executes the command
+// renderAndExecute renders the template and executes the command, and marks a
+// retry for the next event (including resync) if either fails.
 func (w *Watcher) renderAndExecute() error {
+	err := w.render()
+	w.retryPending = err != nil
+	return err
+}
+
+func (w *Watcher) render() error {
 	// Build node data
 	nodes := make([]NodeInfo, 0, len(w.nodeIPs))
 	allIPs := make([]string, 0, len(w.nodeIPs)+len(w.config.StaticIPs))
@@ -545,7 +553,7 @@ func (w *Watcher) renderAndExecute() error {
 
 	// Calculate hash to compare with previous render
 	dataHash := w.calculateHash(data)
-	if dataHash == w.currentHash {
+	if dataHash == w.currentHash && !w.retryPending {
 		w.logger.Debug("Data hash unchanged, skipping render")
 		return nil
 	}
