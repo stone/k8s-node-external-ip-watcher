@@ -399,3 +399,23 @@ func TestDeleteTombstoneNonNode(t *testing.T) {
 		t.Fatalf("expected 0 command runs, got %d", n)
 	}
 }
+
+func TestOutputSortedByNodeName(t *testing.T) {
+	const want = "203.0.113.1\n203.0.113.2\n203.0.113.3\n198.51.100.1\n"
+	for _, tc := range []struct{ tmpl, want string }{
+		{ipsTmpl, want},
+		{"{{range .Nodes}}{{.Name}} {{end}}", "a b c "},
+	} {
+		w, _, env := newTestWatcher(t, defaultCfg(), tc.tmpl)
+		w.nodeIPs = map[string]string{"c": "203.0.113.3", "a": "203.0.113.1", "b": "203.0.113.2"}
+		for i := 0; i < 10; i++ {
+			w.currentHash = ""
+			if err := w.renderAndExecute(); err != nil {
+				t.Fatal(err)
+			}
+			if out := readOutput(t, env); out != tc.want {
+				t.Fatalf("render %d: got %q, want %q", i, out, tc.want)
+			}
+		}
+	}
+}

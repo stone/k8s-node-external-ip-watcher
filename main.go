@@ -520,7 +520,11 @@ func (w *Watcher) renderAndExecute() error {
 			Name:       name,
 			ExternalIP: ip,
 		})
-		allIPs = append(allIPs, ip)
+	}
+	// Sorted so output is stable across restarts.
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Name < nodes[j].Name })
+	for _, n := range nodes {
+		allIPs = append(allIPs, n.ExternalIP)
 	}
 
 	// Add our static IPs
