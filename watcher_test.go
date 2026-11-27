@@ -419,3 +419,41 @@ func TestOutputSortedByNodeName(t *testing.T) {
 		}
 	}
 }
+
+func TestLostExternalIPDropped(t *testing.T) {
+	w, cs, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	startWatcher(t, w, env)
+
+	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
+	addNode(t, cs, fakeNode("n2", "203.0.113.2"))
+	eventually(t, wait, func() bool { return cmdRuns(t, env) == 2 }, "two runs")
+	setIP(t, cs, "n2", "")
+	eventually(t, wait, func() bool {
+		out := readOutput(t, env)
+		return !strings.Contains(out, "203.0.113.2") && strings.Contains(out, "203.0.113.1")
+	}, "n2 dropped from output")
+	if n := cmdRuns(t, env); n != 3 {
+		t.Fatalf("expected 3 command runs, got %d", n)
+	}
+}
+
+func TestLostExternalIPBlockedByMin(t *testing.T) {
+	cfg := defaultCfg()
+	cfg.MinNodeCount = 2
+	w, cs, env := newTestWatcher(t, cfg, ipsTmpl)
+	startWatcher(t, w, env)
+
+	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
+	addNode(t, cs, fakeNode("n2", "203.0.113.2"))
+	eventually(t, wait, func() bool { return cmdRuns(t, env) == 1 }, "render at min")
+	updates := eventsDelta("UPDATE")
+	setIP(t, cs, "n2", "")
+	eventually(t, wait, func() bool { return updates() >= 1 }, "UPDATE processed")
+	out := readOutput(t, env)
+	if !strings.Contains(out, "203.0.113.1") || !strings.Contains(out, "203.0.113.2") {
+		t.Fatalf("below min: output changed to %q", out)
+	}
+	if n := cmdRuns(t, env); n != 1 {
+		t.Fatalf("below min: expected 1 run, got %d", n)
+	}
+}

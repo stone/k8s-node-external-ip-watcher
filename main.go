@@ -473,7 +473,13 @@ func (w *Watcher) handleNodeEvent(eventType string, node *corev1.Node) {
 			changed = true
 			w.logger.Info("Node removed", "node", nodeName, "ip", oldIP)
 		}
-	} else if newIP != "" {
+	} else if newIP == "" {
+		if oldIP != "" {
+			delete(w.nodeIPs, nodeName)
+			changed = true
+			w.logger.Info("Node lost external IP", "node", nodeName, "ip", oldIP)
+		}
+	} else {
 		if oldIP != newIP {
 			w.nodeIPs[nodeName] = newIP
 			changed = true
