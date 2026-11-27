@@ -274,11 +274,8 @@ func TestIPChangeRerenders(t *testing.T) {
 	setIP(t, cs, "n1", "203.0.113.9")
 	eventually(t, wait, func() bool {
 		out := readOutput(t, env)
-		return strings.Contains(out, "203.0.113.9") && !strings.Contains(out, "203.0.113.1\n")
-	}, "output has new IP only")
-	if n := cmdRuns(t, env); n != 2 {
-		t.Fatalf("expected 2 command runs, got %d", n)
-	}
+		return strings.Contains(out, "203.0.113.9") && !strings.Contains(out, "203.0.113.1\n") && cmdRuns(t, env) == 2
+	}, "output has new IP only, command run twice")
 }
 
 func TestUnrelatedUpdateNoRender(t *testing.T) {
@@ -303,10 +300,9 @@ func TestDeleteRerenders(t *testing.T) {
 	addNode(t, cs, fakeNode("n2", "203.0.113.2"))
 	eventually(t, wait, func() bool { return cmdRuns(t, env) == 2 }, "two runs")
 	deleteNode(t, cs, "n2")
-	eventually(t, wait, func() bool { return !strings.Contains(readOutput(t, env), "203.0.113.2") }, "n2 removed")
-	if n := cmdRuns(t, env); n != 3 {
-		t.Fatalf("expected 3 command runs, got %d", n)
-	}
+	eventually(t, wait, func() bool {
+		return !strings.Contains(readOutput(t, env), "203.0.113.2") && cmdRuns(t, env) == 3
+	}, "n2 removed, command run 3 times")
 }
 
 func TestMinNodeCountBlocksDelete(t *testing.T) {
@@ -432,11 +428,8 @@ func TestLostExternalIPDropped(t *testing.T) {
 	setIP(t, cs, "n2", "")
 	eventually(t, wait, func() bool {
 		out := readOutput(t, env)
-		return !strings.Contains(out, "203.0.113.2") && strings.Contains(out, "203.0.113.1")
-	}, "n2 dropped from output")
-	if n := cmdRuns(t, env); n != 3 {
-		t.Fatalf("expected 3 command runs, got %d", n)
-	}
+		return !strings.Contains(out, "203.0.113.2") && strings.Contains(out, "203.0.113.1") && cmdRuns(t, env) == 3
+	}, "n2 dropped from output, command run 3 times")
 }
 
 func TestLostExternalIPBlockedByMin(t *testing.T) {

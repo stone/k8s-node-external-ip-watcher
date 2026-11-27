@@ -1,8 +1,10 @@
-.PHONY: build clean run test fmt vet install
+.PHONY: build clean run test fmt vet install e2e e2e-up e2e-down
 
 BINARY_NAME=k8s-node-external-ip-watcher
 VERSION?=$(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 LDFLAGS=-ldflags "-X main.version=$(VERSION)"
+KIND_CLUSTER ?= node-ip-watcher-e2e
+E2E_KUBECONFIG ?= $(CURDIR)/.e2e-kubeconfig
 
 build:
 	go build $(LDFLAGS) -o $(BINARY_NAME)
@@ -40,3 +42,15 @@ docker-build:
 
 docker-run:
 	docker run --rm -v $(PWD)/config.yaml:/config/config.yaml $(BINARY_NAME):$(VERSION)
+
+e2e-up:
+	kind get clusters | grep -qx $(KIND_CLUSTER) || kind create cluster --name $(KIND_CLUSTER) --wait 120s
+	kind get kubeconfig --name $(KIND_CLUSTER) > $(E2E_KUBECONFIG)
+	kubectl --kubeconfig $(E2E_KUBECONFIG) apply -f k8s-manifests/
+
+e2e: build e2e-up
+	E2E_KUBECONFIG=$(E2E_KUBECONFIG) E2E_BINARY=$(CURDIR)/$(BINARY_NAME) go test -tags e2e -v -count=1 -timeout 10m ./e2e/
+
+e2e-down:
+	kind delete cluster --name $(KIND_CLUSTER)
+	rm -f $(E2E_KUBECONFIG)
