@@ -232,6 +232,13 @@ func deleteNode(t *testing.T, cs *fake.Clientset, name string) {
 	}
 }
 
+// handled waits for the event handler that bumped an event counter to finish:
+// counters are incremented under w.mu, so taking the lock waits out the render.
+func handled(w *Watcher) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+}
+
 func defaultCfg() Config {
 	return Config{MinNodeCount: 1, StaticIPs: []string{"198.51.100.1"}}
 }
@@ -257,6 +264,7 @@ func TestNodeWithoutExternalIPIgnored(t *testing.T) {
 
 	addNode(t, cs, fakeNode("n1", ""))
 	eventually(t, wait, func() bool { return adds() == 1 }, "ADD event processed")
+	handled(w)
 	if out := readOutput(t, env); out != "" {
 		t.Fatalf("expected no output, got %q", out)
 	}
@@ -287,6 +295,7 @@ func TestUnrelatedUpdateNoRender(t *testing.T) {
 	updates := eventsDelta("UPDATE")
 	setLabel(t, cs, "n1", "foo", "bar")
 	eventually(t, wait, func() bool { return updates() >= 1 }, "UPDATE event processed")
+	handled(w)
 	if n := cmdRuns(t, env); n != 1 {
 		t.Fatalf("expected 1 command run, got %d", n)
 	}
@@ -314,6 +323,7 @@ func TestMinNodeCountBlocksDelete(t *testing.T) {
 
 	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
 	eventually(t, wait, func() bool { return adds() == 1 }, "first ADD")
+	handled(w)
 	if out := readOutput(t, env); out != "" {
 		t.Fatalf("below min: expected no output, got %q", out)
 	}
@@ -324,6 +334,7 @@ func TestMinNodeCountBlocksDelete(t *testing.T) {
 
 	deleteNode(t, cs, "n2")
 	eventually(t, wait, func() bool { return deletes() == 1 }, "DELETE processed")
+	handled(w)
 	if out := readOutput(t, env); out != before {
 		t.Fatalf("below min: output changed to %q", out)
 	}
@@ -334,6 +345,7 @@ func TestMinNodeCountBlocksDelete(t *testing.T) {
 	// Re-adding the same IP restores the rendered state: nothing to do.
 	addNode(t, cs, fakeNode("n2", "203.0.113.2"))
 	eventually(t, wait, func() bool { return adds() == 3 }, "re-ADD processed")
+	handled(w)
 	if n := cmdRuns(t, env); n != 1 {
 		t.Fatalf("re-add same IP: expected 1 run, got %d", n)
 	}
@@ -444,6 +456,7 @@ func TestLostExternalIPBlockedByMin(t *testing.T) {
 	updates := eventsDelta("UPDATE")
 	setIP(t, cs, "n2", "")
 	eventually(t, wait, func() bool { return updates() >= 1 }, "UPDATE processed")
+	handled(w)
 	out := readOutput(t, env)
 	if !strings.Contains(out, "203.0.113.1") || !strings.Contains(out, "203.0.113.2") {
 		t.Fatalf("below min: output changed to %q", out)
@@ -473,6 +486,7 @@ func TestFailedCommandRetriedOnResync(t *testing.T) {
 
 	runs, updates := cmdRuns(t, env), eventsDelta("UPDATE")
 	eventually(t, wait, func() bool { return updates() >= 2 }, "two more resyncs")
+	handled(w)
 	if n := cmdRuns(t, env); n != runs {
 		t.Fatalf("command re-ran after success: %d runs, want %d", n, runs)
 	}
@@ -487,6 +501,7 @@ func TestStartupRendersOnce(t *testing.T) {
 	startWatcher(t, w, env)
 
 	eventually(t, wait, func() bool { return adds() == 3 && cmdRuns(t, env) >= 1 }, "startup events and first render")
+	handled(w)
 	if n := cmdRuns(t, env); n != 1 {
 		t.Fatalf("expected 1 command run at startup, got %d", n)
 	}
