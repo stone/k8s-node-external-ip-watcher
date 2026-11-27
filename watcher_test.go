@@ -1,0 +1,367 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"bytes"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"text/template"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+const ipsTmpl = "{{range .AllIPs}}{{.}}\n{{end}}"
+
+type testEnv struct {
+	Dir, OutputPath, CmdLog, FailMarker string
+	watchStarted                        chan struct{}
+	logs                                *syncBuffer
+}
+
+// syncBuffer collects watcher logs: tests wait on log lines and dump them on failure.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// newTestWatcher builds a Watcher backed by a fake clientset, with output, template
+// and a logging command script under t.TempDir().
+func newTestWatcher(t *testing.T, cfg Config, tmpl string, nodes ...*corev1.Node) (*Watcher, *fake.Clientset, testEnv) {
+	t.Helper()
+	dir := t.TempDir()
+	env := testEnv{
+		Dir:          dir,
+		OutputPath:   filepath.Join(dir, "output"),
+		CmdLog:       filepath.Join(dir, "cmd.log"),
+		FailMarker:   filepath.Join(dir, "fail"),
+		watchStarted: make(chan struct{}),
+		logs:         &syncBuffer{},
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("watcher logs:\n%s", env.logs)
+		}
+	})
+	cfg.OutputPath = env.OutputPath
+	cfg.TemplatePath = filepath.Join(dir, "template.tmpl")
+	cfg.Command = filepath.Join(dir, "cmd.sh")
+	if err := os.WriteFile(cfg.TemplatePath, []byte(tmpl), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\necho \"$1\" >> %s\n[ ! -f %s ]\n", env.CmdLog, env.FailMarker)
+	if err := os.WriteFile(cfg.Command, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := template.ParseFiles(cfg.TemplatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	objs := make([]runtime.Object, 0, len(nodes))
+	for _, n := range nodes {
+		objs = append(objs, n)
+	}
+	cs := fake.NewClientset(objs...)
+	// The fake informer can miss objects created between its List and Watch;
+	// signal when the watch is registered so tests mutate only after that.
+	var once sync.Once
+	cs.PrependWatchReactor("*", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		w, err := cs.Tracker().Watch(action.GetResource(), action.GetNamespace())
+		if err != nil {
+			return false, nil, err
+		}
+		once.Do(func() { close(env.watchStarted) })
+		return true, w, nil
+	})
+
+	w := &Watcher{
+		config:  &cfg,
+		client:  cs,
+		logger:  slog.New(slog.NewTextHandler(env.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		nodeIPs: make(map[string]string),
+		tmpl:    parsed,
+	}
+	return w, cs, env
+}
+
+// startWatcher runs w.Run until the test ends; returns once the informer watch is
+// registered and the cache has synced.
+func startWatcher(t *testing.T, w *Watcher, env testEnv) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := w.Run(ctx); err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+	select {
+	case <-env.watchStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("informer watch not started")
+	}
+	eventually(t, wait, func() bool { return strings.Contains(env.logs.String(), "Cache synced") }, "cache synced")
+}
+
+func fakeNode(name, externalIP string) *corev1.Node {
+	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	n.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}}
+	if externalIP != "" {
+		n.Status.Addresses = append(n.Status.Addresses, corev1.NodeAddress{Type: corev1.NodeExternalIP, Address: externalIP})
+	}
+	return n
+}
+
+func eventually(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %s: %s", timeout, msg)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func cmdRuns(t *testing.T, env testEnv) int {
+	t.Helper()
+	data, err := os.ReadFile(env.CmdLog)
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Count(string(data), "\n")
+}
+
+func readOutput(t *testing.T, env testEnv) string {
+	t.Helper()
+	data, err := os.ReadFile(env.OutputPath)
+	if os.IsNotExist(err) {
+		return ""
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func eventsDelta(eventType string) func() float64 {
+	base := testutil.ToFloat64(nodeEventsTotal.WithLabelValues(eventType))
+	return func() float64 { return testutil.ToFloat64(nodeEventsTotal.WithLabelValues(eventType)) - base }
+}
+
+func rendersDelta(result string) func() float64 {
+	base := testutil.ToFloat64(rendersTotal.WithLabelValues(result))
+	return func() float64 { return testutil.ToFloat64(rendersTotal.WithLabelValues(result)) - base }
+}
+
+func cmdDelta(result string) func() float64 {
+	base := testutil.ToFloat64(commandExecutionsTotal.WithLabelValues(result))
+	return func() float64 { return testutil.ToFloat64(commandExecutionsTotal.WithLabelValues(result)) - base }
+}
+
+func addNode(t *testing.T, cs *fake.Clientset, n *corev1.Node) {
+	t.Helper()
+	if _, err := cs.CoreV1().Nodes().Create(context.Background(), n, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setIP(t *testing.T, cs *fake.Clientset, name, ip string) {
+	t.Helper()
+	ctx := context.Background()
+	n, err := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Status.Addresses = fakeNode(name, ip).Status.Addresses
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, n, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setLabel(t *testing.T, cs *fake.Clientset, name, k, v string) {
+	t.Helper()
+	ctx := context.Background()
+	n, err := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.Labels == nil {
+		n.Labels = map[string]string{}
+	}
+	n.Labels[k] = v
+	if _, err := cs.CoreV1().Nodes().Update(ctx, n, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func deleteNode(t *testing.T, cs *fake.Clientset, name string) {
+	t.Helper()
+	if err := cs.CoreV1().Nodes().Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func defaultCfg() Config {
+	return Config{MinNodeCount: 1, StaticIPs: []string{"198.51.100.1"}}
+}
+
+const wait = 5 * time.Second
+
+func TestAddNodeRenders(t *testing.T) {
+	w, cs, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	startWatcher(t, w, env)
+
+	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
+	eventually(t, wait, func() bool { return cmdRuns(t, env) == 1 }, "command run once")
+	out := readOutput(t, env)
+	if !strings.Contains(out, "203.0.113.1") || !strings.Contains(out, "198.51.100.1") {
+		t.Fatalf("output missing node or static IP: %q", out)
+	}
+}
+
+func TestNodeWithoutExternalIPIgnored(t *testing.T) {
+	w, cs, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	startWatcher(t, w, env)
+	adds := eventsDelta("ADD")
+
+	addNode(t, cs, fakeNode("n1", ""))
+	eventually(t, wait, func() bool { return adds() == 1 }, "ADD event processed")
+	if out := readOutput(t, env); out != "" {
+		t.Fatalf("expected no output, got %q", out)
+	}
+	if n := cmdRuns(t, env); n != 0 {
+		t.Fatalf("expected 0 command runs, got %d", n)
+	}
+}
+
+func TestIPChangeRerenders(t *testing.T) {
+	w, cs, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	startWatcher(t, w, env)
+
+	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
+	eventually(t, wait, func() bool { return cmdRuns(t, env) == 1 }, "first run")
+	setIP(t, cs, "n1", "203.0.113.9")
+	eventually(t, wait, func() bool {
+		out := readOutput(t, env)
+		return strings.Contains(out, "203.0.113.9") && !strings.Contains(out, "203.0.113.1\n")
+	}, "output has new IP only")
+	if n := cmdRuns(t, env); n != 2 {
+		t.Fatalf("expected 2 command runs, got %d", n)
+	}
+}
+
+func TestUnrelatedUpdateNoRender(t *testing.T) {
+	w, cs, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	startWatcher(t, w, env)
+
+	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
+	eventually(t, wait, func() bool { return cmdRuns(t, env) == 1 }, "first run")
+	updates := eventsDelta("UPDATE")
+	setLabel(t, cs, "n1", "foo", "bar")
+	eventually(t, wait, func() bool { return updates() >= 1 }, "UPDATE event processed")
+	if n := cmdRuns(t, env); n != 1 {
+		t.Fatalf("expected 1 command run, got %d", n)
+	}
+}
+
+func TestDeleteRerenders(t *testing.T) {
+	w, cs, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	startWatcher(t, w, env)
+
+	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
+	addNode(t, cs, fakeNode("n2", "203.0.113.2"))
+	eventually(t, wait, func() bool { return cmdRuns(t, env) == 2 }, "two runs")
+	deleteNode(t, cs, "n2")
+	eventually(t, wait, func() bool { return !strings.Contains(readOutput(t, env), "203.0.113.2") }, "n2 removed")
+	if n := cmdRuns(t, env); n != 3 {
+		t.Fatalf("expected 3 command runs, got %d", n)
+	}
+}
+
+func TestMinNodeCountBlocksDelete(t *testing.T) {
+	cfg := defaultCfg()
+	cfg.MinNodeCount = 2
+	w, cs, env := newTestWatcher(t, cfg, ipsTmpl)
+	startWatcher(t, w, env)
+	adds, deletes := eventsDelta("ADD"), eventsDelta("DELETE")
+
+	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
+	eventually(t, wait, func() bool { return adds() == 1 }, "first ADD")
+	if out := readOutput(t, env); out != "" {
+		t.Fatalf("below min: expected no output, got %q", out)
+	}
+
+	addNode(t, cs, fakeNode("n2", "203.0.113.2"))
+	eventually(t, wait, func() bool { return cmdRuns(t, env) == 1 }, "render at min")
+	before := readOutput(t, env)
+
+	deleteNode(t, cs, "n2")
+	eventually(t, wait, func() bool { return deletes() == 1 }, "DELETE processed")
+	if out := readOutput(t, env); out != before {
+		t.Fatalf("below min: output changed to %q", out)
+	}
+	if n := cmdRuns(t, env); n != 1 {
+		t.Fatalf("below min: expected 1 run, got %d", n)
+	}
+
+	// Re-adding the same IP restores the rendered state: nothing to do.
+	addNode(t, cs, fakeNode("n2", "203.0.113.2"))
+	eventually(t, wait, func() bool { return adds() == 3 }, "re-ADD processed")
+	if n := cmdRuns(t, env); n != 1 {
+		t.Fatalf("re-add same IP: expected 1 run, got %d", n)
+	}
+}
+
+func TestCommandFailureCounted(t *testing.T) {
+	w, cs, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	if err := os.WriteFile(env.FailMarker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	startWatcher(t, w, env)
+	failures := cmdDelta("failure")
+
+	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
+	eventually(t, wait, func() bool { return failures() == 1 }, "command failure counted")
+}
+
+func TestTemplateErrorCounted(t *testing.T) {
+	w, cs, env := newTestWatcher(t, defaultCfg(), "{{.Missing}}")
+	startWatcher(t, w, env)
+	failures := rendersDelta("failure")
+
+	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
+	eventually(t, wait, func() bool { return failures() == 1 }, "render failure counted")
+	if n := cmdRuns(t, env); n != 0 {
+		t.Fatalf("expected 0 command runs, got %d", n)
+	}
+}
