@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -100,11 +101,13 @@ func newTestWatcher(t *testing.T, cfg Config, tmpl string, nodes ...*corev1.Node
 	})
 
 	w := &Watcher{
-		config:  &cfg,
-		client:  cs,
-		logger:  slog.New(slog.NewTextHandler(env.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		nodeIPs: make(map[string]string),
-		tmpl:    parsed,
+		config:         &cfg,
+		client:         cs,
+		logger:         slog.New(slog.NewTextHandler(env.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		nodeIPs:        make(map[string]string),
+		tmpl:           parsed,
+		commandTimeout: time.Minute,
+		syncTimeout:    time.Minute,
 	}
 	return w, cs, env
 }
@@ -573,5 +576,119 @@ func TestInitialSyncDropsStaleState(t *testing.T) {
 	eventually(t, wait, func() bool { return cmdRuns(t, env) == 1 }, "startup render")
 	if out := readOutput(t, env); strings.Contains(out, "203.0.113.66") {
 		t.Fatalf("stale node rendered: %q", out)
+	}
+}
+
+func TestFailedRenderKeepsPreviousOutput(t *testing.T) {
+	w, _, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	if err := os.WriteFile(env.OutputPath, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Writes some IPs, then fails: a truncating write would leave a partial file.
+	w.tmpl = template.Must(template.New("t").Parse(ipsTmpl + "{{.Missing}}"))
+	w.nodeIPs = map[string]string{"n1": "203.0.113.1"}
+
+	if err := w.renderAndExecute(); err == nil {
+		t.Fatal("expected template error")
+	}
+	if out := readOutput(t, env); out != "old\n" {
+		t.Fatalf("output changed on failed render: %q", out)
+	}
+	entries, _ := os.ReadDir(env.Dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			t.Fatalf("temp file left behind: %s", e.Name())
+		}
+	}
+}
+
+func TestOutputReadableByOthers(t *testing.T) {
+	w, _, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	w.nodeIPs = map[string]string{"n1": "203.0.113.1"}
+	if err := w.renderAndExecute(); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(env.OutputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm()&0o044 != 0o044 {
+		t.Fatalf("output mode %v not readable by group/others", fi.Mode().Perm())
+	}
+}
+
+func TestHangingCommandTimesOut(t *testing.T) {
+	w, _, _ := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	if err := os.WriteFile(w.config.Command, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w.commandTimeout = 200 * time.Millisecond
+	w.nodeIPs = map[string]string{"n1": "203.0.113.1"}
+	failures := cmdDelta("failure")
+
+	done := make(chan error, 1)
+	go func() { done <- w.renderAndExecute() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+	case <-time.After(wait):
+		t.Fatal("command not stopped by timeout")
+	}
+	if failures() != 1 {
+		t.Fatalf("timeout not counted as failure")
+	}
+}
+
+func TestCacheSyncTimeout(t *testing.T) {
+	w, cs, _ := newTestWatcher(t, defaultCfg(), ipsTmpl)
+	w.syncTimeout = 300 * time.Millisecond
+	cs.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("nodes is forbidden")
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected sync error")
+		}
+	case <-time.After(wait):
+		t.Fatal("Run still waiting for cache sync")
+	}
+}
+
+func TestKubeconfigFallback(t *testing.T) {
+	cfg := defaultCfg()
+	cfg.TemplatePath = filepath.Join(t.TempDir(), "t.tmpl")
+	if err := os.WriteFile(cfg.TemplatePath, []byte(ipsTmpl), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("KUBECONFIG", "")
+
+	// No ~/.kube/config (as in a pod): must not fail on the missing file, so
+	// client-go can fall back to the in-cluster ServiceAccount.
+	if _, err := NewWatcher(&cfg, logger); err != nil && strings.Contains(err.Error(), ".kube") {
+		t.Fatalf("missing ~/.kube/config blocked in-cluster fallback: %v", err)
+	}
+
+	// With ~/.kube/config present it is still used.
+	kc := "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: 'https://203.0.113.10'}}]\n" +
+		"users: [{name: u, user: {token: x}}]\ncontexts: [{name: x, context: {cluster: c, user: u}}]\ncurrent-context: x\n"
+	if err := os.MkdirAll(filepath.Join(home, ".kube"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".kube", "config"), []byte(kc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewWatcher(&cfg, logger); err != nil {
+		t.Fatalf("~/.kube/config not used: %v", err)
 	}
 }

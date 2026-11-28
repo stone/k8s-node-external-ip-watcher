@@ -111,17 +111,19 @@ type NodeInfo struct {
 
 // Watcher manages the node watching logic
 type Watcher struct {
-	config        *Config
-	client        kubernetes.Interface
-	logger        *slog.Logger
-	mu            sync.RWMutex
-	currentHash   string
-	retryPending  bool              // last render or command failed; retry on next event
-	synced        bool              // initial sync done; events before it only update state
-	retryAfter    time.Time         // earliest retry of a failed render or command
-	retryInterval time.Duration     // min time between retries without a node change
-	nodeIPs       map[string]string // node name -> external IP
-	tmpl          *template.Template
+	config         *Config
+	client         kubernetes.Interface
+	logger         *slog.Logger
+	mu             sync.RWMutex
+	currentHash    string
+	retryPending   bool              // last render or command failed; retry on next event
+	synced         bool              // initial sync done; events before it only update state
+	retryAfter     time.Time         // earliest retry of a failed render or command
+	retryInterval  time.Duration     // min time between retries without a node change
+	commandTimeout time.Duration     // max run time of the command
+	syncTimeout    time.Duration     // max wait for the first node list
+	nodeIPs        map[string]string // node name -> external IP
+	tmpl           *template.Template
 }
 
 func main() {
@@ -290,10 +292,10 @@ func NewWatcher(cfg *Config, logger *slog.Logger) (*Watcher, error) {
 	kubeconfig := cfg.KubeConfig
 	if kubeconfig == "" {
 		kubeconfig = os.Getenv("KUBECONFIG")
-		if kubeconfig == "" {
-			homeDir, err := os.UserHomeDir()
-			if err == nil {
-				kubeconfig = filepath.Join(homeDir, ".kube", "config")
+		if homeDir, err := os.UserHomeDir(); kubeconfig == "" && err == nil {
+			// Only if it exists: an empty path lets client-go use the in-cluster ServiceAccount.
+			if p := filepath.Join(homeDir, ".kube", "config"); fileExists(p) {
+				kubeconfig = p
 			}
 		}
 	}
@@ -320,7 +322,9 @@ func NewWatcher(cfg *Config, logger *slog.Logger) (*Watcher, error) {
 		nodeIPs: make(map[string]string),
 		tmpl:    tmpl,
 		// Stops a failing command re-running for every node on each resync.
-		retryInterval: 30 * time.Second,
+		retryInterval:  30 * time.Second,
+		commandTimeout: 2 * time.Minute,
+		syncTimeout:    2 * time.Minute,
 	}, nil
 }
 
@@ -357,8 +361,14 @@ func (w *Watcher) Run(ctx context.Context) error {
 
 	// Wait for cache sync
 	w.logger.Info("Waiting for cache sync")
-	if !cache.WaitForCacheSync(ctx.Done(), nodeInformer.HasSynced) {
-		return fmt.Errorf("failed to sync cache")
+	// Bounded so bad credentials or RBAC exit the process instead of hanging.
+	syncCtx, cancelSync := context.WithTimeout(ctx, w.syncTimeout)
+	defer cancelSync()
+	if !cache.WaitForCacheSync(syncCtx.Done(), nodeInformer.HasSynced) {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("failed to sync cache within %s: check kubeconfig and RBAC", w.syncTimeout)
 	}
 
 	w.logger.Info("Cache synced, performing initial sync")
@@ -577,21 +587,9 @@ func (w *Watcher) render() error {
 	// Render template to file
 	w.logger.Info("Rendering template", "output", w.config.OutputPath, "nodeCount", len(nodes))
 
-	outputFile, err := os.Create(w.config.OutputPath)
-	if err != nil {
+	if err := w.writeOutput(data); err != nil {
 		rendersTotal.WithLabelValues("failure").Inc()
-		return fmt.Errorf("create output file: %w", err)
-	}
-	defer outputFile.Close()
-
-	if err := w.tmpl.Execute(outputFile, data); err != nil {
-		rendersTotal.WithLabelValues("failure").Inc()
-		return fmt.Errorf("execute template: %w", err)
-	}
-
-	if err := outputFile.Sync(); err != nil {
-		rendersTotal.WithLabelValues("failure").Inc()
-		return fmt.Errorf("sync output file: %w", err)
+		return err
 	}
 
 	w.currentHash = dataHash
@@ -599,6 +597,39 @@ func (w *Watcher) render() error {
 
 	// Execute command
 	return w.executeCommand()
+}
+
+// writeOutput renders to a temp file and renames it over the output, so readers
+// never see a partial file and a failed render keeps the previous one.
+func (w *Watcher) writeOutput(data NodeData) error {
+	f, err := os.CreateTemp(filepath.Dir(w.config.OutputPath), ".node-ips-*")
+	if err != nil {
+		return fmt.Errorf("create temp output file: %w", err)
+	}
+	defer os.Remove(f.Name()) // no-op after a successful rename
+	defer f.Close()
+
+	if err := w.tmpl.Execute(f, data); err != nil {
+		return fmt.Errorf("execute template: %w", err)
+	}
+	if err := f.Chmod(0o644); err != nil {
+		return fmt.Errorf("chmod output file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync output file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close output file: %w", err)
+	}
+	if err := os.Rename(f.Name(), w.config.OutputPath); err != nil {
+		return fmt.Errorf("replace output file: %w", err)
+	}
+	return nil
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func (w *Watcher) calculateHash(data NodeData) string {
@@ -635,7 +666,9 @@ func (w *Watcher) executeCommand() error {
 		"arg", w.config.OutputPath,
 	)
 
-	cmd := exec.Command(w.config.Command, w.config.OutputPath)
+	ctx, cancel := context.WithTimeout(context.Background(), w.commandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, w.config.Command, w.config.OutputPath)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 

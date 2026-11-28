@@ -44,13 +44,15 @@ be monitored and acted upon.
 # Log level: debug, info, warn, error
 logLevel: info
 
-# Path to kubeconfig file (optional)
+# Path to kubeconfig file (optional; falls back to $KUBECONFIG,
+# ~/.kube/config, then the in-cluster ServiceAccount)
 kubeConfig: /path/to/kubeconfig
 
 # Path to the Go template file
 templatePath: template.tmpl
 
-# Path where the rendered output will be written
+# Path where the rendered output will be written. The file is replaced
+# atomically (temp file + rename), so its directory must be writable.
 outputPath: /tmp/node-ips.conf
 
 # Command to execute after rendering
