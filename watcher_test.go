@@ -14,6 +14,7 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -177,19 +178,10 @@ func readOutput(t *testing.T, env testEnv) string {
 	return string(data)
 }
 
-func eventsDelta(eventType string) func() float64 {
-	base := testutil.ToFloat64(nodeEventsTotal.WithLabelValues(eventType))
-	return func() float64 { return testutil.ToFloat64(nodeEventsTotal.WithLabelValues(eventType)) - base }
-}
-
-func rendersDelta(result string) func() float64 {
-	base := testutil.ToFloat64(rendersTotal.WithLabelValues(result))
-	return func() float64 { return testutil.ToFloat64(rendersTotal.WithLabelValues(result)) - base }
-}
-
-func cmdDelta(result string) func() float64 {
-	base := testutil.ToFloat64(commandExecutionsTotal.WithLabelValues(result))
-	return func() float64 { return testutil.ToFloat64(commandExecutionsTotal.WithLabelValues(result)) - base }
+// delta returns how much a counter grew since this call; metrics are global.
+func delta(c *prometheus.CounterVec, label string) func() float64 {
+	base := testutil.ToFloat64(c.WithLabelValues(label))
+	return func() float64 { return testutil.ToFloat64(c.WithLabelValues(label)) - base }
 }
 
 func addNode(t *testing.T, cs *fake.Clientset, n *corev1.Node) {
@@ -263,7 +255,7 @@ func TestAddNodeRenders(t *testing.T) {
 func TestNodeWithoutExternalIPIgnored(t *testing.T) {
 	w, cs, env := newTestWatcher(t, defaultCfg(), ipsTmpl)
 	startWatcher(t, w, env)
-	adds := eventsDelta("ADD")
+	adds := delta(nodeEventsTotal, "ADD")
 
 	addNode(t, cs, fakeNode("n1", ""))
 	eventually(t, wait, func() bool { return adds() == 1 }, "ADD event processed")
@@ -295,7 +287,7 @@ func TestUnrelatedUpdateNoRender(t *testing.T) {
 
 	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
 	eventually(t, wait, func() bool { return cmdRuns(t, env) == 1 }, "first run")
-	updates := eventsDelta("UPDATE")
+	updates := delta(nodeEventsTotal, "UPDATE")
 	setLabel(t, cs, "n1", "foo", "bar")
 	eventually(t, wait, func() bool { return updates() >= 1 }, "UPDATE event processed")
 	handled(w)
@@ -322,7 +314,7 @@ func TestMinNodeCountBlocksDelete(t *testing.T) {
 	cfg.MinNodeCount = 2
 	w, cs, env := newTestWatcher(t, cfg, ipsTmpl)
 	startWatcher(t, w, env)
-	adds, deletes := eventsDelta("ADD"), eventsDelta("DELETE")
+	adds, deletes := delta(nodeEventsTotal, "ADD"), delta(nodeEventsTotal, "DELETE")
 
 	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
 	eventually(t, wait, func() bool { return adds() == 1 }, "first ADD")
@@ -360,7 +352,7 @@ func TestCommandFailureCounted(t *testing.T) {
 		t.Fatal(err)
 	}
 	startWatcher(t, w, env)
-	failures := cmdDelta("failure")
+	failures := delta(commandExecutionsTotal, "failure")
 
 	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
 	eventually(t, wait, func() bool { return failures() == 1 }, "command failure counted")
@@ -369,7 +361,7 @@ func TestCommandFailureCounted(t *testing.T) {
 func TestTemplateErrorCounted(t *testing.T) {
 	w, cs, env := newTestWatcher(t, defaultCfg(), "{{.Missing}}")
 	startWatcher(t, w, env)
-	failures := rendersDelta("failure")
+	failures := delta(rendersTotal, "failure")
 
 	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
 	eventually(t, wait, func() bool { return failures() == 1 }, "render failure counted")
@@ -456,7 +448,7 @@ func TestLostExternalIPBlockedByMin(t *testing.T) {
 	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
 	addNode(t, cs, fakeNode("n2", "203.0.113.2"))
 	eventually(t, wait, func() bool { return cmdRuns(t, env) == 1 }, "render at min")
-	updates := eventsDelta("UPDATE")
+	updates := delta(nodeEventsTotal, "UPDATE")
 	setIP(t, cs, "n2", "")
 	eventually(t, wait, func() bool { return updates() >= 1 }, "UPDATE processed")
 	handled(w)
@@ -477,7 +469,7 @@ func TestFailedCommandRetriedOnResync(t *testing.T) {
 		t.Fatal(err)
 	}
 	startWatcher(t, w, env)
-	failures, successes := cmdDelta("failure"), cmdDelta("success")
+	failures, successes := delta(commandExecutionsTotal, "failure"), delta(commandExecutionsTotal, "success")
 
 	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
 	eventually(t, wait, func() bool { return failures() == 1 }, "first command fails")
@@ -487,7 +479,7 @@ func TestFailedCommandRetriedOnResync(t *testing.T) {
 	}
 	eventually(t, wait, func() bool { return successes() == 1 }, "command retried on resync without node change")
 
-	runs, updates := cmdRuns(t, env), eventsDelta("UPDATE")
+	runs, updates := cmdRuns(t, env), delta(nodeEventsTotal, "UPDATE")
 	eventually(t, wait, func() bool { return updates() >= 2 }, "two more resyncs")
 	handled(w)
 	if n := cmdRuns(t, env); n != runs {
@@ -498,7 +490,7 @@ func TestFailedCommandRetriedOnResync(t *testing.T) {
 func TestStartupRendersOnce(t *testing.T) {
 	cfg := defaultCfg()
 	cfg.MinNodeCount = 2
-	adds := eventsDelta("ADD")
+	adds := delta(nodeEventsTotal, "ADD")
 	w, _, env := newTestWatcher(t, cfg, ipsTmpl,
 		fakeNode("n1", "203.0.113.1"), fakeNode("n2", "203.0.113.2"), fakeNode("n3", "203.0.113.3"))
 	startWatcher(t, w, env)
@@ -523,7 +515,7 @@ func TestStartupFailedCommandRetried(t *testing.T) {
 	if err := os.WriteFile(env.FailMarker, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	failures, successes := cmdDelta("failure"), cmdDelta("success")
+	failures, successes := delta(commandExecutionsTotal, "failure"), delta(commandExecutionsTotal, "success")
 	startWatcher(t, w, env)
 
 	eventually(t, wait, func() bool { return failures() == 1 }, "startup command fails")
@@ -549,7 +541,7 @@ func TestFailedCommandRetryThrottled(t *testing.T) {
 		t.Fatal(err)
 	}
 	startWatcher(t, w, env)
-	failures, updates := cmdDelta("failure"), eventsDelta("UPDATE")
+	failures, updates := delta(commandExecutionsTotal, "failure"), delta(nodeEventsTotal, "UPDATE")
 
 	addNode(t, cs, fakeNode("n1", "203.0.113.1"))
 	eventually(t, wait, func() bool { return failures() == 1 }, "first command fails")
@@ -624,7 +616,7 @@ func TestHangingCommandTimesOut(t *testing.T) {
 	}
 	w.commandTimeout = 200 * time.Millisecond
 	w.nodeIPs = map[string]string{"n1": "203.0.113.1"}
-	failures := cmdDelta("failure")
+	failures := delta(commandExecutionsTotal, "failure")
 
 	done := make(chan error, 1)
 	go func() { done <- w.renderAndExecute() }()
@@ -690,5 +682,25 @@ func TestKubeconfigFallback(t *testing.T) {
 	}
 	if _, err := NewWatcher(&cfg, logger); err != nil {
 		t.Fatalf("~/.kube/config not used: %v", err)
+	}
+}
+
+func TestSetupLoggerLevels(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		level string
+		want  slog.Level // lowest enabled level
+	}{
+		{"debug", slog.LevelDebug},
+		{"info", slog.LevelInfo},
+		{"warn", slog.LevelWarn},
+		{"error", slog.LevelError},
+		{"", slog.LevelInfo},
+		{"bogus", slog.LevelInfo},
+	} {
+		l := setupLogger(tc.level)
+		if !l.Enabled(ctx, tc.want) || l.Enabled(ctx, tc.want-1) {
+			t.Errorf("level %q: lowest enabled level is not %v", tc.level, tc.want)
+		}
 	}
 }

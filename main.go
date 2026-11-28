@@ -114,7 +114,7 @@ type Watcher struct {
 	config         *Config
 	client         kubernetes.Interface
 	logger         *slog.Logger
-	mu             sync.RWMutex
+	mu             sync.Mutex
 	currentHash    string
 	retryPending   bool              // last render or command failed; retry on next event
 	synced         bool              // initial sync done; events before it only update state
@@ -236,27 +236,9 @@ func loadConfig(configFile, logLevel, kubeConfig, templatePath, outputPath, metr
 
 // setupLogger creates a logger with the specified level
 func setupLogger(level string) *slog.Logger {
-	var logLevel slog.Level
-
-	switch level {
-	case "debug":
-		logLevel = slog.LevelDebug
-	case "info":
-		logLevel = slog.LevelInfo
-	case "warn":
-		logLevel = slog.LevelWarn
-	case "error":
-		logLevel = slog.LevelError
-	default:
-		logLevel = slog.LevelInfo
-	}
-
-	opts := &slog.HandlerOptions{
-		Level: logLevel,
-	}
-
-	handler := slog.NewTextHandler(os.Stdout, opts)
-	return slog.New(handler)
+	var logLevel slog.Level // zero value is info, kept for empty or unknown levels
+	_ = logLevel.UnmarshalText([]byte(level))
+	return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 }
 
 // startHTTPServer starts the HTTP server for metrics and health endpoints
@@ -292,11 +274,12 @@ func NewWatcher(cfg *Config, logger *slog.Logger) (*Watcher, error) {
 	kubeconfig := cfg.KubeConfig
 	if kubeconfig == "" {
 		kubeconfig = os.Getenv("KUBECONFIG")
-		if homeDir, err := os.UserHomeDir(); kubeconfig == "" && err == nil {
-			// Only if it exists: an empty path lets client-go use the in-cluster ServiceAccount.
-			if p := filepath.Join(homeDir, ".kube", "config"); fileExists(p) {
-				kubeconfig = p
-			}
+	}
+	// Only if it exists: an empty path lets client-go use the in-cluster ServiceAccount.
+	if homeDir, err := os.UserHomeDir(); kubeconfig == "" && err == nil {
+		p := filepath.Join(homeDir, ".kube", "config")
+		if _, err := os.Stat(p); err == nil {
+			kubeconfig = p
 		}
 	}
 
@@ -406,17 +389,9 @@ func (w *Watcher) initialSync(informer cache.SharedIndexInformer) error {
 			w.logger.Warn("Unexpected object type in store")
 			continue
 		}
-		var externalIP string
-		for _, addr := range node.Status.Addresses {
-			if addr.Type == corev1.NodeExternalIP {
-				externalIP = addr.Address
-				break
-			}
-		}
-
-		if externalIP != "" {
-			w.nodeIPs[node.Name] = externalIP
-			w.logger.Info("Discovered node", "node", node.Name, "ip", externalIP)
+		if ip := externalIP(node); ip != "" {
+			w.nodeIPs[node.Name] = ip
+			w.logger.Info("Discovered node", "node", node.Name, "ip", ip)
 		} else {
 			w.logger.Debug("Node has no external IP", "node", node.Name)
 		}
@@ -445,6 +420,16 @@ func (w *Watcher) initialSync(informer cache.SharedIndexInformer) error {
 	return nil
 }
 
+// externalIP returns the node's first ExternalIP address, or "".
+func externalIP(node *corev1.Node) string {
+	for _, addr := range node.Status.Addresses {
+		if addr.Type == corev1.NodeExternalIP {
+			return addr.Address
+		}
+	}
+	return ""
+}
+
 // onDelete handles informer deletes, including tombstones for nodes deleted
 // while the watch was disconnected.
 func (w *Watcher) onDelete(obj any) {
@@ -470,14 +455,7 @@ func (w *Watcher) handleNodeEvent(eventType string, node *corev1.Node) {
 	nodeName := node.Name
 	oldIP := w.nodeIPs[nodeName]
 
-	// Extract external IP
-	var newIP string
-	for _, addr := range node.Status.Addresses {
-		if addr.Type == corev1.NodeExternalIP {
-			newIP = addr.Address
-			break
-		}
-	}
+	newIP := externalIP(node)
 
 	w.logger.Debug("Node event received",
 		"type", eventType,
@@ -625,11 +603,6 @@ func (w *Watcher) writeOutput(data NodeData) error {
 		return fmt.Errorf("replace output file: %w", err)
 	}
 	return nil
-}
-
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }
 
 func (w *Watcher) calculateHash(data NodeData) string {
