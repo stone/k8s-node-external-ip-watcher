@@ -44,7 +44,8 @@ be monitored and acted upon.
 # Log level: debug, info, warn, error
 logLevel: info
 
-# Path to kubeconfig file (optional)
+# Path to kubeconfig file (optional; falls back to $KUBECONFIG,
+# ~/.kube/config, then the in-cluster ServiceAccount)
 kubeConfig: /path/to/kubeconfig
 
 # Path to the Go template file
@@ -216,6 +217,21 @@ backend k8s_nodes
     server {{ .Name }} {{ .ExternalIP }}:80 check
 {{- end }}
 ```
+
+## Testing
+
+```bash
+make test      # unit tests, no cluster needed
+make e2e       # smoke tests of the built binary against a kind cluster
+make e2e-down  # delete the kind cluster
+```
+
+`make e2e` needs Docker, kind and kubectl. It creates the kind cluster
+`node-ip-watcher-e2e` on first run and reuses it afterwards. The tests run the
+watcher with the `node-ip-watcher` ServiceAccount from `k8s-manifests/` and
+create fake nodes with external IPs, since kind nodes have none.
+
+Rendered nodes are sorted by node name, so output is stable across restarts.
 
 ## Kubernetes RBAC Setup for k8s-node-external-ip-watcher
 

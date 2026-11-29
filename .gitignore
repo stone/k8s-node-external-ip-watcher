@@ -36,3 +36,6 @@ config.yaml
 
 # OS
 .DS_Store
+
+# kind e2e kubeconfig
+.e2e-kubeconfig
