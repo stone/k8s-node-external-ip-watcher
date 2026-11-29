@@ -27,7 +27,11 @@ jobs:
           go vet -tags e2e ./...
 
       - name: Test
-        run: make test
+        run: set -o pipefail; make test 2>&1 | tee test.log
+
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: .github/test-summary.sh "Unit tests" test.log >> "$GITHUB_STEP_SUMMARY"
 
   e2e:
     name: Kind e2e tests
@@ -48,4 +52,8 @@ jobs:
           install_only: true
 
       - name: Test
-        run: make e2e
+        run: set -o pipefail; make e2e 2>&1 | tee test.log
+
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: .github/test-summary.sh "Kind e2e tests" test.log >> "$GITHUB_STEP_SUMMARY"
