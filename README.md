@@ -51,8 +51,7 @@ kubeConfig: /path/to/kubeconfig
 # Path to the Go template file
 templatePath: template.tmpl
 
-# Path where the rendered output will be written. The file is replaced
-# atomically (temp file + rename), so its directory must be writable.
+# Path where the rendered output will be written
 outputPath: /tmp/node-ips.conf
 
 # Command to execute after rendering
@@ -222,7 +221,7 @@ backend k8s_nodes
 ## Testing
 
 ```bash
-make test      # logic tests against a fake API server, no cluster needed
+make test      # unit tests, no cluster needed
 make e2e       # smoke tests of the built binary against a kind cluster
 make e2e-down  # delete the kind cluster
 ```

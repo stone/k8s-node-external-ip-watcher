@@ -2,12 +2,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -25,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 )
@@ -61,7 +64,7 @@ var (
 	currentNodeCount = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Name: "k8s_node_watcher_nodes_current",
-			Help: "Current number of nodes being monitored",
+			Help: "Current number of nodes with an external IP",
 		},
 	)
 
@@ -93,6 +96,7 @@ type Config struct {
 	ResyncInterval int      `yaml:"resyncInterval"` // in seconds
 	MinNodeCount   int      `yaml:"minNodeCount"`   // minimum nodes to prevent empty list
 	MetricsAddr    string   `yaml:"metricsAddr"`    // address for metrics/health HTTP server
+	CommandTimeout int      `yaml:"commandTimeout"` // max command runtime in seconds
 }
 
 // NodeData is the template data
@@ -109,21 +113,26 @@ type NodeInfo struct {
 	ExternalIP string
 }
 
+// defaultDebounce is how long the render loop waits after the first change,
+// so event bursts coalesce into one render+command (see adr/0001)
+const defaultDebounce = 2 * time.Second
+
+// defaultRetryDelay is how long the render loop waits before retrying a
+// failed render or command when no node event arrives in the meantime
+const defaultRetryDelay = 30 * time.Second
+
 // Watcher manages the node watching logic
 type Watcher struct {
-	config         *Config
-	client         kubernetes.Interface
-	logger         *slog.Logger
-	mu             sync.Mutex
-	currentHash    string
-	retryPending   bool              // last render or command failed; retry on next event
-	synced         bool              // initial sync done; events before it only update state
-	retryAfter     time.Time         // earliest retry of a failed render or command
-	retryInterval  time.Duration     // min time between retries without a node change
-	commandTimeout time.Duration     // max run time of the command
-	syncTimeout    time.Duration     // max wait for the first node list
-	nodeIPs        map[string]string // node name -> external IP
-	tmpl           *template.Template
+	config      *Config
+	client      kubernetes.Interface
+	logger      *slog.Logger
+	mu          sync.RWMutex
+	currentHash string
+	nodeIPs     map[string]string // node name -> external IP
+	tmpl        *template.Template
+	renderCh    chan struct{} // signals the render loop that state changed
+	debounce    time.Duration
+	retryDelay  time.Duration // wait before retrying a failed render or command
 }
 
 func main() {
@@ -157,7 +166,11 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	httpServer := startHTTPServer(cfg.MetricsAddr, logger)
+	httpServer, err := startHTTPServer(cfg.MetricsAddr, logger)
+	if err != nil {
+		logger.Error("Failed to start HTTP server", "error", err)
+		os.Exit(1)
+	}
 	defer func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutdownCancel()
@@ -189,6 +202,7 @@ func loadConfig(configFile, logLevel, kubeConfig, templatePath, outputPath, metr
 		ResyncInterval: 300,              // 5 minutes default
 		MinNodeCount:   1,                // at least 1 node by default (safety net?)
 		MetricsAddr:    "localhost:8089", // default metric listener address
+		CommandTimeout: 30,               // 30 seconds default
 	}
 
 	// Load from file if it exists
@@ -230,62 +244,114 @@ func loadConfig(configFile, logLevel, kubeConfig, templatePath, outputPath, metr
 	if cfg.Command == "" {
 		return nil, fmt.Errorf("command is required")
 	}
+	if cfg.ResyncInterval < 0 {
+		return nil, fmt.Errorf("resyncInterval must not be negative, got %d", cfg.ResyncInterval)
+	}
+	if cfg.MinNodeCount < 0 {
+		return nil, fmt.Errorf("minNodeCount must not be negative, got %d", cfg.MinNodeCount)
+	}
+	if cfg.CommandTimeout <= 0 {
+		return nil, fmt.Errorf("commandTimeout must be positive, got %d", cfg.CommandTimeout)
+	}
 
 	return cfg, nil
 }
 
 // setupLogger creates a logger with the specified level
 func setupLogger(level string) *slog.Logger {
-	var logLevel slog.Level // zero value is info, kept for empty or unknown levels
-	_ = logLevel.UnmarshalText([]byte(level))
-	return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
+	var logLevel slog.Level
+
+	switch level {
+	case "debug":
+		logLevel = slog.LevelDebug
+	case "info":
+		logLevel = slog.LevelInfo
+	case "warn":
+		logLevel = slog.LevelWarn
+	case "error":
+		logLevel = slog.LevelError
+	default:
+		logLevel = slog.LevelInfo
+	}
+
+	opts := &slog.HandlerOptions{
+		Level: logLevel,
+	}
+
+	handler := slog.NewTextHandler(os.Stdout, opts)
+	return slog.New(handler)
 }
 
-// startHTTPServer starts the HTTP server for metrics and health endpoints
-func startHTTPServer(addr string, logger *slog.Logger) *http.Server {
+// startHTTPServer starts the metrics/health server. It listens synchronously
+// so a bad address fails at startup; Addr holds the actual listen address
+func startHTTPServer(addr string, logger *slog.Logger) (*http.Server, error) {
 	mux := http.NewServeMux()
 
 	// Simple 200 OK health check endpoint
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("ok\n"))
+		_, _ = w.Write([]byte("ok\n"))
 	})
 
 	// Metrics endpoint
 	mux.Handle("/metrics", promhttp.Handler())
 
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("listen on %s: %w", addr, err)
+	}
+
 	server := &http.Server{
-		Addr:    addr,
-		Handler: mux,
+		Addr:              listener.Addr().String(),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	go func() {
-		logger.Info("Starting HTTP server", "addr", addr)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		logger.Info("Starting HTTP server", "addr", server.Addr)
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			logger.Error("HTTP server error", "error", err)
 		}
 	}()
 
-	return server
+	return server, nil
+}
+
+// buildRestConfig resolves kubeconfig (config, KUBECONFIG, ~/.kube/config)
+// and falls back to in-cluster config when no file is found
+func buildRestConfig(kubeConfig string) (*rest.Config, error) {
+	if kubeConfig == "" {
+		kubeConfig = os.Getenv("KUBECONFIG")
+	}
+	if kubeConfig == "" {
+		if homeDir, err := os.UserHomeDir(); err == nil {
+			candidate := filepath.Join(homeDir, ".kube", "config")
+			if _, err := os.Stat(candidate); err == nil {
+				kubeConfig = candidate
+			}
+		}
+	}
+
+	if kubeConfig == "" {
+		config, err := rest.InClusterConfig()
+		if err != nil {
+			return nil, fmt.Errorf("no kubeconfig found and in-cluster config failed: %w", err)
+		}
+		return config, nil
+	}
+
+	config, err := clientcmd.BuildConfigFromFlags("", kubeConfig)
+	if err != nil {
+		return nil, fmt.Errorf("build kubeconfig from %s: %w", kubeConfig, err)
+	}
+	return config, nil
 }
 
 // NewWatcher creates a new API Watcher instance
 func NewWatcher(cfg *Config, logger *slog.Logger) (*Watcher, error) {
-	kubeconfig := cfg.KubeConfig
-	if kubeconfig == "" {
-		kubeconfig = os.Getenv("KUBECONFIG")
-	}
-	// Only if it exists: an empty path lets client-go use the in-cluster ServiceAccount.
-	if homeDir, err := os.UserHomeDir(); kubeconfig == "" && err == nil {
-		p := filepath.Join(homeDir, ".kube", "config")
-		if _, err := os.Stat(p); err == nil {
-			kubeconfig = p
-		}
-	}
-
-	config, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
+	config, err := buildRestConfig(cfg.KubeConfig)
 	if err != nil {
-		return nil, fmt.Errorf("build kubeconfig: %w", err)
+		return nil, err
 	}
 
 	clientset, err := kubernetes.NewForConfig(config)
@@ -299,16 +365,28 @@ func NewWatcher(cfg *Config, logger *slog.Logger) (*Watcher, error) {
 	}
 
 	return &Watcher{
-		config:  cfg,
-		client:  clientset,
-		logger:  logger,
-		nodeIPs: make(map[string]string),
-		tmpl:    tmpl,
-		// Stops a failing command re-running for every node on each resync.
-		retryInterval:  30 * time.Second,
-		commandTimeout: 2 * time.Minute,
-		syncTimeout:    2 * time.Minute,
+		config:     cfg,
+		client:     clientset,
+		logger:     logger,
+		nodeIPs:    make(map[string]string),
+		tmpl:       tmpl,
+		renderCh:   make(chan struct{}, 1),
+		debounce:   defaultDebounce,
+		retryDelay: defaultRetryDelay,
 	}, nil
+}
+
+// nodeFromObj extracts a Node from an informer event object, unwrapping
+// DeletedFinalStateUnknown tombstones delivered when a delete was missed.
+func nodeFromObj(obj any) (*corev1.Node, bool) {
+	if node, ok := obj.(*corev1.Node); ok {
+		return node, true
+	}
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		node, ok := tombstone.Obj.(*corev1.Node)
+		return node, ok
+	}
+	return nil, false
 }
 
 // Run starts the watcher
@@ -320,128 +398,91 @@ func (w *Watcher) Run(ctx context.Context) error {
 	nodeInformer := factory.Core().V1().Nodes().Informer()
 
 	// Add event handlers for node events
-	// TODO:
-	// 	- Watch for NodeNotReady conditions?
-	//  - Handle taints?
-	//  - Handle node cordoning/draining?
+	// TODO: handle NotReady conditions, taints and cordoning/draining?
 	_, err := nodeInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
-			node := obj.(*corev1.Node)
-			w.handleNodeEvent("ADD", node)
+			if node, ok := nodeFromObj(obj); ok {
+				w.handleNodeEvent("ADD", node)
+			} else {
+				w.logger.Warn("Received non-node object in ADD event")
+			}
 		},
 		UpdateFunc: func(oldObj, newObj any) {
-			node := newObj.(*corev1.Node)
-			w.handleNodeEvent("UPDATE", node)
+			if node, ok := nodeFromObj(newObj); ok {
+				w.handleNodeEvent("UPDATE", node)
+			} else {
+				w.logger.Warn("Received non-node object in UPDATE event")
+			}
 		},
-		DeleteFunc: w.onDelete,
+		DeleteFunc: func(obj any) {
+			if node, ok := nodeFromObj(obj); ok {
+				w.handleNodeEvent("DELETE", node)
+			} else {
+				w.logger.Warn("Received non-node object in DELETE event")
+			}
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("add event handler: %w", err)
 	}
 
-	// Start informer
+	// Start the debounced render loop; node events only signal it
+	go w.renderLoop(ctx)
+
+	// Start informer. It replays every existing node as an ADD event,
+	// so no separate initial sync is needed
 	factory.Start(ctx.Done())
 
 	// Wait for cache sync
 	w.logger.Info("Waiting for cache sync")
-	// Bounded so bad credentials or RBAC exit the process instead of hanging.
-	syncCtx, cancelSync := context.WithTimeout(ctx, w.syncTimeout)
-	defer cancelSync()
-	if !cache.WaitForCacheSync(syncCtx.Done(), nodeInformer.HasSynced) {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return fmt.Errorf("failed to sync cache within %s: check kubeconfig and RBAC", w.syncTimeout)
+	if !cache.WaitForCacheSync(ctx.Done(), nodeInformer.HasSynced) {
+		return fmt.Errorf("failed to sync cache")
 	}
 
-	w.logger.Info("Cache synced, performing initial sync")
-
-	// Perform initial sync to get all current nodes
-	// This will not fail even if there are no nodes yet
-	if err := w.initialSync(nodeInformer); err != nil {
-		w.logger.Error("Initial sync failed, continuing to watch", "error", err)
-	} else {
-		w.logger.Info("Initial sync complete, watching for node changes")
-	}
+	w.logger.Info("Cache synced, watching for node changes")
 
 	<-ctx.Done()
 	return nil
 }
 
-// initialSync fetches all current nodes and renders the initial template
-func (w *Watcher) initialSync(informer cache.SharedIndexInformer) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	defer func() { w.synced = true }()
-
-	// The informer cache is the full truth now; drop state from events for
-	// nodes deleted before this ran.
-	w.nodeIPs = make(map[string]string)
-
-	// List all nodes from informer's store
-	items := informer.GetStore().List()
-	w.logger.Info("Initial node discovery", "count", len(items))
-
-	// Extract external IPs from all nodes
-	for _, item := range items {
-		node, ok := item.(*corev1.Node)
-		if !ok {
-			w.logger.Warn("Unexpected object type in store")
-			continue
-		}
-		if ip := externalIP(node); ip != "" {
-			w.nodeIPs[node.Name] = ip
-			w.logger.Info("Discovered node", "node", node.Name, "ip", ip)
-		} else {
-			w.logger.Debug("Node has no external IP", "node", node.Name)
-		}
+// renderLoop renders and executes after node changes, debouncing bursts of
+// events into a single render
+func (w *Watcher) renderLoop(ctx context.Context) {
+	timer := time.NewTimer(0)
+	if !timer.Stop() {
+		<-timer.C
 	}
+	pending := false
 
-	// Update node count gauge
-	currentNodeCount.Set(float64(len(w.nodeIPs)))
-
-	// Check minimum node count (warning only, don't fail on startup)
-	if len(w.nodeIPs) < w.config.MinNodeCount {
-		w.logger.Warn("Node count below minimum, skipping initial render",
-			"current", len(w.nodeIPs),
-			"minimum", w.config.MinNodeCount,
-		)
-		return nil
-	}
-
-	// Render and execute for initial state
-	if len(w.nodeIPs) > 0 {
-		if err := w.renderAndExecute(); err != nil {
-			w.logger.Error("Initial render failed, will retry on node changes", "error", err)
-			// Don't return error - continue watching
+	for {
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-w.renderCh:
+			if !pending {
+				timer.Reset(w.debounce)
+				pending = true
+			}
+		case <-timer.C:
+			pending = false
+			if err := w.renderAndExecute(); err != nil {
+				w.logger.Error("Failed to render and execute, will retry",
+					"error", err, "retryIn", w.retryDelay)
+				timer.Reset(w.retryDelay)
+				pending = true
+			}
 		}
 	}
-
-	return nil
 }
 
-// externalIP returns the node's first ExternalIP address, or "".
-func externalIP(node *corev1.Node) string {
-	for _, addr := range node.Status.Addresses {
-		if addr.Type == corev1.NodeExternalIP {
-			return addr.Address
-		}
+// signalRender wakes the render loop without blocking; if a render is
+// already pending the signal is coalesced
+func (w *Watcher) signalRender() {
+	select {
+	case w.renderCh <- struct{}{}:
+	default:
 	}
-	return ""
-}
-
-// onDelete handles informer deletes, including tombstones for nodes deleted
-// while the watch was disconnected.
-func (w *Watcher) onDelete(obj any) {
-	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-		obj = tombstone.Obj
-	}
-	node, ok := obj.(*corev1.Node)
-	if !ok {
-		w.logger.Warn("Unexpected object in delete event", "type", fmt.Sprintf("%T", obj))
-		return
-	}
-	w.handleNodeEvent("DELETE", node)
 }
 
 // handleNodeEvent processes node events
@@ -455,7 +496,14 @@ func (w *Watcher) handleNodeEvent(eventType string, node *corev1.Node) {
 	nodeName := node.Name
 	oldIP := w.nodeIPs[nodeName]
 
-	newIP := externalIP(node)
+	// Extract external IP
+	var newIP string
+	for _, addr := range node.Status.Addresses {
+		if addr.Type == corev1.NodeExternalIP {
+			newIP = addr.Address
+			break
+		}
+	}
 
 	w.logger.Debug("Node event received",
 		"type", eventType,
@@ -472,13 +520,7 @@ func (w *Watcher) handleNodeEvent(eventType string, node *corev1.Node) {
 			changed = true
 			w.logger.Info("Node removed", "node", nodeName, "ip", oldIP)
 		}
-	} else if newIP == "" {
-		if oldIP != "" {
-			delete(w.nodeIPs, nodeName)
-			changed = true
-			w.logger.Info("Node lost external IP", "node", nodeName, "ip", oldIP)
-		}
-	} else {
+	} else if newIP != "" {
 		if oldIP != newIP {
 			w.nodeIPs[nodeName] = newIP
 			changed = true
@@ -488,61 +530,57 @@ func (w *Watcher) handleNodeEvent(eventType string, node *corev1.Node) {
 				w.logger.Info("Node IP changed", "node", nodeName, "oldIP", oldIP, "newIP", newIP)
 			}
 		}
+	} else if oldIP != "" {
+		// Safety net: keep the last known IP until the node is deleted,
+		// so a transient cloud-provider hiccup never drops it (see adr/0002)
+		w.logger.Warn("Node lost its external IP, retaining last known IP until node is deleted",
+			"node", nodeName, "ip", oldIP)
 	}
 
 	// Update node count gauge
 	currentNodeCount.Set(float64(len(w.nodeIPs)))
 
 	// If nothing changed, skip rendering
-	// Before the initial sync, only collect state; initialSync renders once.
-	if !w.synced {
-		return
-	}
-
-	if !changed && (!w.retryPending || time.Now().Before(w.retryAfter)) {
+	if !changed {
 		w.logger.Debug("No IP changes detected, skipping render")
 		return
 	}
 
-	// Safety check: prevent removing all nodes
-	if len(w.nodeIPs) < w.config.MinNodeCount {
-		w.logger.Error("Safety check failed: node count below minimum",
-			"current", len(w.nodeIPs),
-			"minimum", w.config.MinNodeCount,
-		)
-		return
-	}
-
-	// Render and execute
-	if err := w.renderAndExecute(); err != nil {
-		w.logger.Error("Failed to render and execute", "error", err)
-	}
+	// Wake the debounced render loop
+	w.signalRender()
 }
 
-// renderAndExecute renders the template and executes the command, and marks a
-// retry for the next event (including resync) after retryInterval if either fails.
+// renderAndExecute renders the template and executes the command, using a
+// snapshot of state so event handling never waits on file writes or commands
 func (w *Watcher) renderAndExecute() error {
-	err := w.render()
-	w.retryPending = err != nil
-	w.retryAfter = time.Now().Add(w.retryInterval)
-	return err
-}
-
-func (w *Watcher) render() error {
-	// Build node data
+	// Build node data from a snapshot of current state
+	w.mu.RLock()
 	nodes := make([]NodeInfo, 0, len(w.nodeIPs))
-	allIPs := make([]string, 0, len(w.nodeIPs)+len(w.config.StaticIPs))
-
 	for name, ip := range w.nodeIPs {
 		nodes = append(nodes, NodeInfo{
 			Name:       name,
 			ExternalIP: ip,
 		})
 	}
-	// Sorted so output is stable across restarts.
-	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Name < nodes[j].Name })
-	for _, n := range nodes {
-		allIPs = append(allIPs, n.ExternalIP)
+	w.mu.RUnlock()
+
+	// Sort by node name so the rendered output is deterministic
+	sort.Slice(nodes, func(i, j int) bool {
+		return nodes[i].Name < nodes[j].Name
+	})
+
+	allIPs := make([]string, 0, len(nodes)+len(w.config.StaticIPs))
+	for _, node := range nodes {
+		allIPs = append(allIPs, node.ExternalIP)
+	}
+
+	// Safety check: never render an empty/short node list (see adr/0002)
+	if len(nodes) < w.config.MinNodeCount {
+		w.logger.Warn("Safety check failed: node count below minimum, skipping render",
+			"current", len(nodes),
+			"minimum", w.config.MinNodeCount,
+		)
+		return nil
 	}
 
 	// Add our static IPs
@@ -557,51 +595,36 @@ func (w *Watcher) render() error {
 
 	// Calculate hash to compare with previous render
 	dataHash := w.calculateHash(data)
-	if dataHash == w.currentHash && !w.retryPending {
+	if dataHash == w.currentHash {
 		w.logger.Debug("Data hash unchanged, skipping render")
 		return nil
 	}
 
-	// Render template to file
+	// Render template to a buffer first so a failed render never
+	// touches the existing output file
 	w.logger.Info("Rendering template", "output", w.config.OutputPath, "nodeCount", len(nodes))
 
-	if err := w.writeOutput(data); err != nil {
+	var buf bytes.Buffer
+	if err := w.tmpl.Execute(&buf, data); err != nil {
 		rendersTotal.WithLabelValues("failure").Inc()
-		return err
-	}
-
-	w.currentHash = dataHash
-	rendersTotal.WithLabelValues("success").Inc()
-
-	// Execute command
-	return w.executeCommand()
-}
-
-// writeOutput renders to a temp file and renames it over the output, so readers
-// never see a partial file and a failed render keeps the previous one.
-func (w *Watcher) writeOutput(data NodeData) error {
-	f, err := os.CreateTemp(filepath.Dir(w.config.OutputPath), ".node-ips-*")
-	if err != nil {
-		return fmt.Errorf("create temp output file: %w", err)
-	}
-	defer os.Remove(f.Name()) // no-op after a successful rename
-	defer f.Close()
-
-	if err := w.tmpl.Execute(f, data); err != nil {
 		return fmt.Errorf("execute template: %w", err)
 	}
-	if err := f.Chmod(0o644); err != nil {
-		return fmt.Errorf("chmod output file: %w", err)
+
+	// shortcut: in-place write, not atomic; a crash mid-write leaves a
+	// partial file until the next render (see adr/0003)
+	if err := os.WriteFile(w.config.OutputPath, buf.Bytes(), 0644); err != nil {
+		rendersTotal.WithLabelValues("failure").Inc()
+		return fmt.Errorf("write output file: %w", err)
 	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync output file: %w", err)
+
+	rendersTotal.WithLabelValues("success").Inc()
+
+	// Only remember this state once the command succeeded, so a failed
+	// command is retried, not skipped as "unchanged" (see adr/0004)
+	if err := w.executeCommand(); err != nil {
+		return err
 	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close output file: %w", err)
-	}
-	if err := os.Rename(f.Name(), w.config.OutputPath); err != nil {
-		return fmt.Errorf("replace output file: %w", err)
-	}
+	w.currentHash = dataHash
 	return nil
 }
 
@@ -615,10 +638,19 @@ func (w *Watcher) calculateHash(data NodeData) string {
 		return nodes[i].Name < nodes[j].Name
 	})
 
+	// Separate fields with a NUL byte so distinct states never
+	// concatenate to the same byte stream
+	sep := []byte{0}
+
 	for _, node := range nodes {
 		h.Write([]byte(node.Name))
+		h.Write(sep)
 		h.Write([]byte(node.ExternalIP))
+		h.Write(sep)
 	}
+
+	// Section marker between nodes and static IPs
+	h.Write([]byte{1})
 
 	// Sort IPs for consistent hashing
 	ips := make([]string, len(data.StaticIPs))
@@ -627,6 +659,7 @@ func (w *Watcher) calculateHash(data NodeData) string {
 
 	for _, ip := range ips {
 		h.Write([]byte(ip))
+		h.Write(sep)
 	}
 
 	return hex.EncodeToString(h.Sum(nil))
@@ -639,8 +672,9 @@ func (w *Watcher) executeCommand() error {
 		"arg", w.config.OutputPath,
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), w.commandTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(w.config.CommandTimeout)*time.Second)
 	defer cancel()
+
 	cmd := exec.CommandContext(ctx, w.config.Command, w.config.OutputPath)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

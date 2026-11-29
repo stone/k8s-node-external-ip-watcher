@@ -262,10 +262,12 @@ func (e *env) metric(t *testing.T, series string) float64 {
 	return -1
 }
 
-// waitLog waits for a watcher log line; handlers log it after deciding not to render.
-func (e *env) waitLog(t *testing.T, substr string) {
+// waitLog waits until a watcher log line has appeared n times; the watcher logs
+// it after deciding not to render.
+func (e *env) waitLog(t *testing.T, substr string, n int) {
 	t.Helper()
-	eventually(t, wait, func() bool { return strings.Contains(readFile(t, e.path("watcher.log")), substr) }, "log: "+substr)
+	eventually(t, wait, func() bool { return strings.Count(readFile(t, e.path("watcher.log")), substr) >= n },
+		fmt.Sprintf("log %dx: %s", n, substr))
 }
 
 func (e *env) output(t *testing.T) string { return readFile(t, e.path("output")) }
@@ -309,7 +311,7 @@ func TestSmoke(t *testing.T) {
 	// 1. Below minNodeCount: nothing rendered. kind's own node has no ExternalIP.
 	createNode(t, cs, "e2e-a", "203.0.113.1")
 	e.startBinary(t)
-	e.waitLog(t, "Initial sync complete")
+	e.waitLog(t, "Safety check failed", 1) // debounced render ran and was skipped
 	if v := e.metric(t, "k8s_node_watcher_nodes_current"); v != 1 {
 		t.Fatalf("nodes_current = %v, want 1", v)
 	}
@@ -359,7 +361,7 @@ func TestSmoke(t *testing.T) {
 
 	// 5. Delete below minNodeCount is blocked.
 	deleteNode(t, cs, "e2e-b")
-	e.waitLog(t, "Safety check failed")
+	e.waitLog(t, "Safety check failed", 2)
 	if out := e.output(t); out != want {
 		t.Fatalf("below min: output changed to %q", out)
 	}
